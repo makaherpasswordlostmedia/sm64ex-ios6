@@ -1354,7 +1354,24 @@ jobs:
           // --- paths / log ---------------------------------------------------------
           const char *ios32_user_dir(void);    // <app>/Documents
           const char *ios32_bundle_dir(void);  // <app>.app
-          void ios32_log(const char *fmt, ...);
+          void ios32_log(const char *fmt, ...);                   // -> Documents/sm64.log  ([uptime M|G] text)
+          void ios32_log_text(const char *tag, const char *text); // multi-line text (shader source, GL info logs)
+
+          // --- diagnostics (ios32_diag.m) ------------------------------------------------
+          void ios32_diag_install(void);                  // main thread, first thing at launch
+          void ios32_diag_thread_init(const char *name);  // per thread: alt signal stack ("game" marks the game thread)
+          void ios32_stage(const char *fmt, ...);         // breadcrumb "what am I doing now" (printed in the crash report)
+          void ios32_stage_lit(const char *lit);          // same, literal strings only, no copy (cheap, per frame)
+          #define IOS32_STAGE(lit) ios32_stage_lit(lit)
+          const char *ios32_diag_stage(void);
+          void ios32_diag_state(const char *s);           // running | background | exit
+          void ios32_diag_frame(void);                    // once per frame: heartbeat, memory, slow-frame detector
+          void ios32_diag_resume(void);                   // after a pause
+          void ios32_diag_set_draw(unsigned shader_id, int tris);  // last GL draw call (shown in the crash report)
+          void ios32_diag_backtrace(const char *why);     // log a symbolized backtrace of the calling thread
+          void ios32_diag_gl_info(void);                  // GL strings + limits (context must be current)
+          int  ios32_gl_check(const char *where);         // glGetError -> log, returns number of errors
+          extern volatile int ios32_stat_shaders, ios32_stat_textures;
 
           // --- input state, written by UI/MFi, read by controller_ios32.c ---------------
           struct Ios32Input {
@@ -1408,24 +1425,14 @@ jobs:
           volatile int ios32_game_idle = 0;
           struct Ios32Input ios32_input;
 
-          static char g_docs[512], g_bundle[512], g_logpath[600];
-          static pthread_mutex_t g_log_mx = PTHREAD_MUTEX_INITIALIZER;
+          static char g_docs[512], g_bundle[512];
           static UIView *g_glview;
 
           const char *ios32_user_dir(void) { return g_docs; }
           const char *ios32_bundle_dir(void) { return g_bundle; }
           UIView *ios32_gl_view(void) { return g_glview; }
 
-          void ios32_log(const char *fmt, ...) {
-              pthread_mutex_lock(&g_log_mx);
-              FILE *f = g_logpath[0] ? fopen(g_logpath, "a") : NULL;
-              if (f) {
-                  va_list a; va_start(a, fmt);
-                  vfprintf(f, fmt, a); fputc('\n', f);
-                  va_end(a); fclose(f);
-              }
-              pthread_mutex_unlock(&g_log_mx);
-          }
+          // ios32_log() lives in ios32_diag.m (log file, crash handler, heartbeat).
 
           // ---------------------------------------------------------------------------
           // GL view
@@ -1894,22 +1901,29 @@ jobs:
           @implementation Ios32AppDelegate
 
           - (void)gameMain:(id)arg {
-              @autoreleasepool { ios32_game_main(); }
+              @autoreleasepool {
+                  ios32_diag_thread_init("game");
+                  ios32_game_main();
+              }
           }
 
           - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
               NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
               snprintf(g_docs, sizeof g_docs, "%s", docs.UTF8String);
               snprintf(g_bundle, sizeof g_bundle, "%s", [[NSBundle mainBundle] bundlePath].UTF8String);
-              snprintf(g_logpath, sizeof g_logpath, "%s/sm64.log", g_docs);
               mkdir(g_docs, 0755);
+              ios32_diag_install();   // log file, crash/exception handlers, previous-run detection
+              ios32_stage("launch: settings");
               ios32_settings_load();
-              ios32_log("---- launch, iOS %s", [[UIDevice currentDevice] systemVersion].UTF8String);
+              ios32_log("[launch] GameController.framework: %s",
+                        NSClassFromString(@"GCController") ? "present (iOS 7+)" : "absent (iOS 6) - MFi pads disabled");
 
+              ios32_stage("launch: window + root view controller");
               self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
               self.window.rootViewController = [Ios32RootVC new];
               [self.window makeKeyAndVisible];
               app.idleTimerDisabled = YES;
+              ios32_log("[launch] window visible, GL view %s", ios32_gl_view() ? "created" : "MISSING");
 
               if (NSClassFromString(@"GCController")) {   // absent on iOS 6
               [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification
@@ -1925,21 +1939,41 @@ jobs:
               }
               [app setStatusBarHidden:YES withAnimation:UIStatusBarAnimationNone];   // iOS 6 (no prefersStatusBarHidden)
 
+              ios32_stage("launch: starting game thread");
               NSThread *t = [[NSThread alloc] initWithTarget:self selector:@selector(gameMain:) object:nil];
               t.stackSize = 8 * 1024 * 1024;
               t.name = @"sm64-game";
               [t start];
+              ios32_log("[launch] game thread started, leaving didFinishLaunching");
               return YES;
           }
 
           // GL work from the background is a hard crash on iOS: stop the game thread
-          // first and wait (bounded) until it confirms it is between frames.
+          // first and wait until it confirms it is between frames (and has glFinish()ed).
           - (void)applicationWillResignActive:(UIApplication *)a {
+              ios32_log("[life] willResignActive");
               ios32_paused = 1;
               ios32_audio_pause(1);
-              for (int i = 0; i < 100 && !ios32_game_idle; i++) usleep(5000);
+              int i = 0;
+              for (; i < 200 && !ios32_game_idle; i++) usleep(5000);
+              if (ios32_game_idle)
+                  ios32_log("[life] game thread idle after %d ms", i * 5);
+              else
+                  ios32_log("[life] WARNING: game thread still busy after 1 s (stage '%s') - GL work in the background kills the app",
+                            ios32_diag_stage());
+          }
+          - (void)applicationDidEnterBackground:(UIApplication *)a {
+              ios32_diag_state("background");
+              int i = 0;
+              for (; i < 400 && !ios32_game_idle; i++) usleep(5000);   // up to 2 s more: must not return while GL is running
+              ios32_log("[life] didEnterBackground (game idle=%d, waited %d ms more)", ios32_game_idle, i * 5);
+          }
+          - (void)applicationWillEnterForeground:(UIApplication *)a {
+              ios32_log("[life] willEnterForeground");
           }
           - (void)applicationDidBecomeActive:(UIApplication *)a {
+              ios32_log("[life] didBecomeActive");
+              ios32_diag_state("running");
               ios32_audio_pause(0);
               ios32_paused = 0;
           }
@@ -1949,6 +1983,498 @@ jobs:
               @autoreleasepool {
                   return UIApplicationMain(argc, argv, nil, NSStringFromClass([Ios32AppDelegate class]));
               }
+          }
+          EOF_SM64
+          cat > src/pc/ios32/ios32_diag.m <<'EOF_SM64'
+          // ios32_diag.m - logging + crash diagnostics for the 32-bit iOS build.
+          //
+          // Everything lands in <Documents>/sm64.log (iTunes file sharing is enabled, or
+          // /var/mobile/Applications/<UUID>/Documents on a jailbroken iOS 6 device):
+          //   sm64.log        current run (stdout/stderr are redirected here too)
+          //   sm64.prev.log   previous run
+          //   sm64.crash.log  copy of the previous log if that run ended without a clean
+          //                   exit (crash, jetsam, watchdog) - never overwritten by a good run
+          //   sm64.state      one fixed-size line: running | background | exit | crashed
+          //
+          // The crash handler runs on an alternate stack, uses only write()/mach calls and
+          // prints: signal + si_code (SIGBUS/BUS_ADRALN = unaligned access), fault address,
+          // registers, a frame-pointer backtrace (+ dladdr names), the last "stage"
+          // breadcrumb, last GL draw and memory use.
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #include <OpenGLES/ES2/gl.h>
+          #include <OpenGLES/ES2/glext.h>
+          #include <mach/mach.h>
+          #include <mach/mach_time.h>
+          #include <mach-o/dyld.h>
+          #include <sys/sysctl.h>
+          #include <sys/stat.h>
+          #include <sys/ucontext.h>
+          #include <signal.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <pthread.h>
+          #include <dlfcn.h>
+          #include <stdarg.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <stdlib.h>
+
+          #include "ios32_host.h"
+
+          volatile int ios32_stat_shaders;
+          volatile int ios32_stat_textures;
+          volatile unsigned ios32_stat_draws;
+          volatile unsigned ios32_stat_tris;
+
+          static int g_fd = -1;
+          static int g_state_fd = -1;
+          static char g_dir[512];
+          static char g_stage_buf[160];
+          static const char *volatile g_stage = "(launch)";
+          static volatile unsigned g_frame;
+          static volatile unsigned g_last_shader;
+          static volatile int g_last_tris;
+          static pthread_t g_main_thread, g_game_thread;
+          static volatile int g_have_game_thread;
+          static volatile sig_atomic_t g_in_crash;
+          static uint64_t g_t0;
+
+          // ---------------------------------------------------------------------------
+          // small helpers (async-signal-safe where they are used from the crash handler)
+          // ---------------------------------------------------------------------------
+          static double uptime_s(void) {
+              static mach_timebase_info_data_t tb;
+              if (tb.denom == 0) mach_timebase_info(&tb);
+              uint64_t d = mach_absolute_time() - g_t0;
+              return (double)d * tb.numer / tb.denom / 1e9;
+          }
+
+          static void raw_write(const char *s, size_t n) {
+              if (g_fd < 0) return;
+              while (n) {
+                  ssize_t w = write(g_fd, s, n);
+                  if (w <= 0) break;
+                  s += w; n -= (size_t)w;
+              }
+          }
+          static void w_str(const char *s) { raw_write(s, strlen(s)); }
+          static void w_hex(unsigned long v) {
+              char b[10]; b[0] = '0'; b[1] = 'x';
+              for (int i = 0; i < 8; i++) b[2 + i] = "0123456789abcdef"[(v >> (28 - 4 * i)) & 15];
+              raw_write(b, 10);
+          }
+          static void w_dec(long v) {
+              char b[24]; int n = 0; unsigned long u = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
+              char t[24]; int k = 0;
+              do { t[k++] = (char)('0' + u % 10); u /= 10; } while (u);
+              if (v < 0) b[n++] = '-';
+              while (k) b[n++] = t[--k];
+              raw_write(b, (size_t)n);
+          }
+
+          static char thread_tag(void) {
+              pthread_t me = pthread_self();
+              if (pthread_equal(me, g_main_thread)) return 'M';
+              if (g_have_game_thread && pthread_equal(me, g_game_thread)) return 'G';
+              return '?';
+          }
+
+          static unsigned rss_mb(void) {
+              struct task_basic_info ti;
+              mach_msg_type_number_t c = TASK_BASIC_INFO_COUNT;
+              if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&ti, &c) == KERN_SUCCESS)
+                  return (unsigned)(ti.resident_size >> 20);
+              return 0;
+          }
+          static unsigned free_mb(void) {
+              vm_statistics_data_t vs;
+              mach_msg_type_number_t c = HOST_VM_INFO_COUNT;
+              vm_size_t ps = 4096;
+              host_page_size(mach_host_self(), &ps);
+              if (host_statistics(mach_host_self(), HOST_VM_INFO, (host_info_t)&vs, &c) == KERN_SUCCESS)
+                  return (unsigned)(((uint64_t)vs.free_count * ps) >> 20);
+              return 0;
+          }
+
+          // ---------------------------------------------------------------------------
+          // public logging
+          // ---------------------------------------------------------------------------
+          void ios32_log(const char *fmt, ...) {
+              char line[2048];
+              int n = snprintf(line, sizeof line, "[%8.3f %c] ", uptime_s(), thread_tag());
+              va_list a; va_start(a, fmt);
+              int m = vsnprintf(line + n, sizeof line - (size_t)n - 2, fmt, a);
+              va_end(a);
+              if (m < 0) m = 0;
+              n += m;
+              if (n > (int)sizeof line - 2) n = (int)sizeof line - 2;
+              line[n++] = '\n';
+              raw_write(line, (size_t)n);
+          }
+
+          // Long text (shader sources, info logs, extension lists) in chunks, line by line.
+          void ios32_log_text(const char *tag, const char *text) {
+              ios32_log("%s (%u bytes) >>>", tag, (unsigned)strlen(text));
+              raw_write(text, strlen(text));
+              raw_write("\n<<<\n", 5);
+          }
+
+          void ios32_stage_lit(const char *lit) { g_stage = lit; }
+          void ios32_stage(const char *fmt, ...) {
+              va_list a; va_start(a, fmt);
+              vsnprintf(g_stage_buf, sizeof g_stage_buf, fmt, a);
+              va_end(a);
+              g_stage = g_stage_buf;
+          }
+          const char *ios32_diag_stage(void) { return g_stage; }
+
+          void ios32_diag_set_draw(unsigned shader_id, int tris) {
+              g_last_shader = shader_id;
+              g_last_tris = tris;
+              ios32_stat_draws++;
+              ios32_stat_tris += (unsigned)tris;
+          }
+
+          // ---------------------------------------------------------------------------
+          // state file: running | background | exit | crashed
+          // ---------------------------------------------------------------------------
+          void ios32_diag_state(const char *s) {
+              if (g_state_fd < 0) return;
+              char buf[256];
+              memset(buf, ' ', sizeof buf);
+              int n = snprintf(buf, sizeof buf - 1, "%s frame=%u rss=%uMB stage=%s", s, g_frame, rss_mb(), g_stage);
+              if (n < 0) n = 0;
+              if (n > (int)sizeof buf - 2) n = (int)sizeof buf - 2;
+              buf[n] = ' ';
+              buf[sizeof buf - 1] = '\n';
+              pwrite(g_state_fd, buf, sizeof buf, 0);
+          }
+
+          // ---------------------------------------------------------------------------
+          // backtrace (frame-pointer walk; r7 is the frame pointer on armv7 iOS)
+          // ---------------------------------------------------------------------------
+          static int safe_read(uintptr_t addr, void *out, size_t n) {
+              vm_size_t got = 0;
+              kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr, (vm_size_t)n,
+                                                   (vm_address_t)out, &got);
+              return kr == KERN_SUCCESS && got == n;
+          }
+
+          static void w_addr_line(int idx, uintptr_t pc, int symbolize) {
+              w_str("  #"); if (idx < 10) w_str("0"); w_dec(idx);
+              w_str("  "); w_hex(pc);
+              intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+              w_str("  (file "); w_hex(pc - (uintptr_t)slide); w_str(")");
+              if (symbolize) {
+                  Dl_info di;
+                  if (dladdr((void *)pc, &di)) {
+                      const char *img = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL;
+                      w_str("  "); w_str(img ? img + 1 : (di.dli_fname ? di.dli_fname : "?"));
+                      if (di.dli_sname) {
+                          w_str(" : "); w_str(di.dli_sname);
+                          w_str(" + "); w_dec((long)(pc - (uintptr_t)di.dli_saddr));
+                      }
+                  }
+              }
+              w_str("\n");
+          }
+
+          static void walk_frames(uintptr_t pc, uintptr_t lr, uintptr_t fp, int symbolize) {
+              int idx = 0;
+              w_addr_line(idx++, pc, symbolize);
+              if (lr) w_addr_line(idx++, lr, symbolize);
+              for (int i = 0; i < 28 && fp && !(fp & 3); i++) {
+                  uintptr_t rec[2];
+                  if (!safe_read(fp, rec, sizeof rec)) break;
+                  if (rec[1]) w_addr_line(idx++, rec[1], symbolize);
+                  if (rec[0] <= fp) break;
+                  fp = rec[0];
+              }
+          }
+
+          void ios32_diag_backtrace(const char *why) {
+              ios32_log("[bt] %s (stage: %s)", why ? why : "", g_stage);
+              walk_frames((uintptr_t)__builtin_return_address(0), 0, (uintptr_t)__builtin_frame_address(0), 1);
+          }
+
+          // ---------------------------------------------------------------------------
+          // crash handler
+          // ---------------------------------------------------------------------------
+          static const char *sig_name(int s) {
+              switch (s) {
+                  case SIGSEGV: return "SIGSEGV (bad memory access)";
+                  case SIGBUS:  return "SIGBUS (bus error / alignment)";
+                  case SIGILL:  return "SIGILL (illegal instruction)";
+                  case SIGFPE:  return "SIGFPE (arithmetic)";
+                  case SIGABRT: return "SIGABRT (abort/assert/uncaught exception)";
+                  case SIGTRAP: return "SIGTRAP (trap/breakpoint)";
+                  case SIGSYS:  return "SIGSYS (bad syscall)";
+                  case SIGALRM: return "SIGALRM (crash handler hung)";
+                  default:      return "?";
+              }
+          }
+          static const char *code_name(int s, int c) {
+              if (s == SIGSEGV) { if (c == 1) return "SEGV_MAPERR: address not mapped (NULL / wild pointer)";
+                                  if (c == 2) return "SEGV_ACCERR: protection fault (write to read-only / exec of data)"; }
+              if (s == SIGBUS)  { if (c == 1) return "BUS_ADRALN: UNALIGNED ACCESS";
+                                  if (c == 2) return "BUS_ADRERR: bad physical address";
+                                  if (c == 3) return "BUS_OBJERR"; }
+              if (s == SIGILL)  { if (c == 1) return "ILL_ILLOPC: illegal opcode (wrong CPU / bad function pointer / ARM-Thumb mixup)"; }
+              return "";
+          }
+
+          static void crash_handler(int sig, siginfo_t *si, void *uctx) {
+              if (g_in_crash) _exit(128 + sig);
+              g_in_crash = 1;
+              alarm(4);   // never hang in here (dladdr takes dyld locks): SIGALRM kills us after 4 s
+              if (g_state_fd >= 0) pwrite(g_state_fd, "crashed", 7, 0);
+
+              w_str("\n=================== CRASH ===================\n");
+              w_str("signal : "); w_str(sig_name(sig)); w_str("\n");
+              w_str("si_code: "); w_dec(si ? si->si_code : -1); w_str("  "); w_str(si ? code_name(sig, si->si_code) : ""); w_str("\n");
+              w_str("fault @ : "); w_hex(si ? (unsigned long)si->si_addr : 0); w_str("\n");
+              w_str("thread  : "); w_str(thread_tag() == 'G' ? "game" : thread_tag() == 'M' ? "main" : "other (audio/GL driver?)"); w_str("\n");
+              w_str("uptime  : "); w_dec((long)uptime_s()); w_str(" s   frame: "); w_dec((long)g_frame); w_str("\n");
+              w_str("stage   : "); w_str(g_stage); w_str("\n");
+              w_str("last draw: shader_id="); w_hex(g_last_shader); w_str(" tris="); w_dec(g_last_tris);
+              w_str("   shaders="); w_dec(ios32_stat_shaders); w_str(" textures="); w_dec(ios32_stat_textures);
+              w_str(" draws="); w_dec((long)ios32_stat_draws); w_str("\n");
+              w_str("memory  : rss="); w_dec(rss_mb()); w_str(" MB, free="); w_dec(free_mb()); w_str(" MB\n");
+
+              uintptr_t pc = 0, lr = 0, fp = 0;
+          #if defined(__arm__)
+              if (uctx) {
+                  ucontext_t *uc = (ucontext_t *)uctx;
+                  if (uc->uc_mcontext) {
+                      _STRUCT_ARM_THREAD_STATE *ss = &uc->uc_mcontext->__ss;
+                      pc = ss->__pc; lr = ss->__lr; fp = ss->__r[7];
+                      w_str("regs    : pc="); w_hex(ss->__pc); w_str(" lr="); w_hex(ss->__lr);
+                      w_str(" sp="); w_hex(ss->__sp); w_str(" cpsr="); w_hex(ss->__cpsr);
+                      w_str((ss->__cpsr & 0x20) ? " [Thumb]\n" : " [ARM]\n");
+                      for (int i = 0; i < 13; i++) {
+                          if (i % 4 == 0) w_str("          ");
+                          w_str("r"); w_dec(i); w_str("="); w_hex(ss->__r[i]); w_str(i % 4 == 3 || i == 12 ? "\n" : " ");
+                      }
+                  }
+              }
+          #endif
+              w_str("image slide: "); w_hex((unsigned long)_dyld_get_image_vmaddr_slide(0));
+              w_str("   (file address = runtime - slide; look it up with `nm -n sm64ios32`)\n");
+              w_str("backtrace (raw):\n");
+              walk_frames(pc, lr, fp, 0);
+              w_str("backtrace (symbols):\n");
+              walk_frames(pc, lr, fp, 1);
+              w_str("=============================================\n");
+              alarm(0);
+              signal(sig, SIG_DFL);   // return -> fault repeats -> system crash reporter also gets it
+          }
+
+          static void exc_handler(NSException *e) {
+              ios32_log("=== UNCAUGHT OBJC EXCEPTION ===\n  name  : %s\n  reason: %s\n  stage : %s",
+                        e.name.UTF8String, e.reason.UTF8String, g_stage);
+              for (NSString *l in [e callStackSymbols]) ios32_log("    %s", l.UTF8String);
+              if (g_state_fd >= 0) pwrite(g_state_fd, "crashed", 7, 0);
+          }
+
+          static void atexit_handler(void) {
+              ios32_log("[exit] exit() called, stage='%s' frame=%u rss=%uMB", g_stage, g_frame, rss_mb());
+              if (!g_in_crash) ios32_diag_state("exit");
+          }
+
+          // ---------------------------------------------------------------------------
+          // setup
+          // ---------------------------------------------------------------------------
+          static void copy_file(const char *from, const char *to) {
+              FILE *a = fopen(from, "rb"); if (!a) return;
+              FILE *b = fopen(to, "wb"); if (!b) { fclose(a); return; }
+              char buf[4096]; size_t n;
+              while ((n = fread(buf, 1, sizeof buf, a)) > 0) fwrite(buf, 1, n, b);
+              fclose(a); fclose(b);
+          }
+
+          static void sysctl_str(const char *name, char *out, size_t n) {
+              size_t sz = n; out[0] = 0;
+              if (sysctlbyname(name, out, &sz, NULL, 0) != 0) snprintf(out, n, "?");
+          }
+
+          void ios32_diag_thread_init(const char *name) {
+              stack_t ss;
+              ss.ss_size = 96 * 1024;
+              ss.ss_sp = malloc(ss.ss_size);   // intentionally never freed: lives as long as the thread
+              ss.ss_flags = 0;
+              int ok = ss.ss_sp && sigaltstack(&ss, NULL) == 0;
+              if (name && !strcmp(name, "game")) { g_game_thread = pthread_self(); g_have_game_thread = 1; }
+              ios32_log("[diag] thread '%s' ready, alt signal stack %s", name ? name : "?", ok ? "ok" : "FAILED");
+          }
+
+          void ios32_diag_install(void) {
+              g_t0 = mach_absolute_time();
+              g_main_thread = pthread_self();
+              snprintf(g_dir, sizeof g_dir, "%s", ios32_user_dir());
+
+              char log[600], prev[600], crash[600], state[600];
+              snprintf(log,   sizeof log,   "%s/sm64.log", g_dir);
+              snprintf(prev,  sizeof prev,  "%s/sm64.prev.log", g_dir);
+              snprintf(crash, sizeof crash, "%s/sm64.crash.log", g_dir);
+              snprintf(state, sizeof state, "%s/sm64.state", g_dir);
+
+              char prev_state[256]; prev_state[0] = 0;
+              FILE *f = fopen(state, "r");
+              if (f) { if (!fgets(prev_state, sizeof prev_state, f)) prev_state[0] = 0; fclose(f); }
+              int unclean = !strncmp(prev_state, "running", 7) || !strncmp(prev_state, "crashed", 7);
+
+              rename(log, prev);
+              if (unclean) copy_file(prev, crash);
+
+              g_fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+              g_state_fd = open(state, O_WRONLY | O_CREAT, 0644);
+              if (g_fd >= 0) {
+                  dup2(g_fd, STDERR_FILENO);
+                  dup2(g_fd, STDOUT_FILENO);
+                  setvbuf(stdout, NULL, _IOLBF, 0);
+                  setvbuf(stderr, NULL, _IONBF, 0);
+              }
+
+              char machine[64], osver[64];
+              unsigned ram = 0; size_t sz = sizeof ram; int ncpu = 0; size_t sz2 = sizeof ncpu;
+              sysctl_str("hw.machine", machine, sizeof machine);
+              sysctl_str("kern.osversion", osver, sizeof osver);
+              sysctlbyname("hw.physmem", &ram, &sz, NULL, 0);
+              sysctlbyname("hw.ncpu", &ncpu, &sz2, NULL, 0);
+              CGRect sb = [UIScreen mainScreen].bounds;
+              ios32_log("================ SM64 ios32 launch ================");
+              ios32_log("[boot] built %s %s, deployment target %d, pointer=%d bytes",
+                        __DATE__, __TIME__, (int)__IPHONE_OS_VERSION_MIN_REQUIRED, (int)sizeof(void *));
+              ios32_log("[boot] device=%s  iOS %s (%s)  ram=%u MB  cpus=%d  screen=%.0fx%.0f @%.1fx",
+                        machine, [[UIDevice currentDevice] systemVersion].UTF8String, osver,
+                        ram >> 20, ncpu, sb.size.width, sb.size.height, [UIScreen mainScreen].scale);
+              ios32_log("[boot] docs=%s", g_dir);
+              if (unclean) {
+                  ios32_log("[boot] !!! PREVIOUS RUN DID NOT EXIT CLEANLY: \"%s\"", prev_state);
+                  ios32_log("[boot] !!! 'crashed' -> see sm64.crash.log for the full report; 'running' -> killed with no signal");
+                  ios32_log("[boot] !!! (jetsam = out of memory, or watchdog 0x8badf00d, or killed from the task manager while active).");
+                  ios32_log("[boot] !!! the last heartbeat in sm64.crash.log shows rss and the stage it died in.");
+              } else if (prev_state[0]) {
+                  ios32_log("[boot] previous run ended cleanly (%.*s)", 10, prev_state);
+              }
+
+              signal(SIGPIPE, SIG_IGN);
+              NSSetUncaughtExceptionHandler(&exc_handler);
+              atexit(&atexit_handler);
+
+              struct sigaction sa;
+              memset(&sa, 0, sizeof sa);
+              sa.sa_sigaction = crash_handler;
+              sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+              sigemptyset(&sa.sa_mask);
+              const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS, SIGALRM };
+              for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, NULL);
+              ios32_diag_thread_init("main");
+
+              [[NSNotificationCenter defaultCenter]
+                  addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil
+                          usingBlock:^(NSNotification *n) {
+                  ios32_log("[mem] !!! MEMORY WARNING: rss=%uMB free=%uMB shaders=%d textures=%d stage='%s'",
+                            rss_mb(), free_mb(), ios32_stat_shaders, ios32_stat_textures, g_stage);
+              }];
+              [[NSNotificationCenter defaultCenter]
+                  addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil
+                          usingBlock:^(NSNotification *n) {
+                  ios32_log("[life] willTerminate");
+                  ios32_diag_state("exit");
+              }];
+              ios32_diag_state("running");
+              ios32_log("[diag] crash handler + exception handler installed");
+          }
+
+          // ---------------------------------------------------------------------------
+          // per-frame heartbeat / slow-frame detector
+          // ---------------------------------------------------------------------------
+          static uint64_t g_last_frame_t, g_hb_t;
+          static unsigned g_hb_frames;
+          static unsigned g_hb_tris, g_hb_draws;
+
+          void ios32_diag_resume(void) { g_last_frame_t = 0; g_hb_t = 0; g_hb_frames = 0; }
+
+          void ios32_diag_frame(void) {
+              static mach_timebase_info_data_t tb;
+              static int slow_logged;
+              if (tb.denom == 0) mach_timebase_info(&tb);
+              uint64_t now = mach_absolute_time();
+              g_frame++;
+              if (g_last_frame_t) {
+                  double ms = (double)(now - g_last_frame_t) * tb.numer / tb.denom / 1e6;
+                  if (ms > 250.0 && slow_logged < 40) {
+                      slow_logged++;
+                      ios32_log("[slow] frame %u took %.0f ms (previous stage was '%s', shaders=%d textures=%d)",
+                                g_frame, ms, g_stage, ios32_stat_shaders, ios32_stat_textures);
+                  }
+              }
+              g_last_frame_t = now;
+              g_hb_frames++;
+              if (!g_hb_t) { g_hb_t = now; g_hb_tris = ios32_stat_tris; g_hb_draws = ios32_stat_draws; return; }
+              double secs = (double)(now - g_hb_t) * tb.numer / tb.denom / 1e9;
+              if (secs >= 5.0) {
+                  unsigned dt = ios32_stat_tris - g_hb_tris, dd = ios32_stat_draws - g_hb_draws;
+                  ios32_log("[hb] frame=%u fps=%.1f rss=%uMB free=%uMB shaders=%d textures=%d tris/frame=%u draws/frame=%u",
+                            g_frame, g_hb_frames / secs, rss_mb(), free_mb(), ios32_stat_shaders,
+                            ios32_stat_textures, g_hb_frames ? dt / g_hb_frames : 0, g_hb_frames ? dd / g_hb_frames : 0);
+                  ios32_diag_state("running");
+                  g_hb_t = now; g_hb_frames = 0; g_hb_tris = ios32_stat_tris; g_hb_draws = ios32_stat_draws;
+              }
+          }
+
+          // ---------------------------------------------------------------------------
+          // OpenGL helpers (call on the thread that owns the context)
+          // ---------------------------------------------------------------------------
+          static const char *gl_err_name(GLenum e) {
+              switch (e) {
+                  case GL_INVALID_ENUM: return "GL_INVALID_ENUM";
+                  case GL_INVALID_VALUE: return "GL_INVALID_VALUE";
+                  case GL_INVALID_OPERATION: return "GL_INVALID_OPERATION";
+                  case GL_OUT_OF_MEMORY: return "GL_OUT_OF_MEMORY";
+                  case GL_INVALID_FRAMEBUFFER_OPERATION: return "GL_INVALID_FRAMEBUFFER_OPERATION";
+                  default: return "?";
+              }
+          }
+
+          int ios32_gl_check(const char *where) {
+              static int logged;
+              int count = 0;
+              GLenum e;
+              while ((e = glGetError()) != GL_NO_ERROR && count < 8) {
+                  count++;
+                  if (logged < 60) {
+                      logged++;
+                      ios32_log("[GL] ERROR %s (0x%x) at %s  [stage: %s, last shader %08x]%s",
+                                gl_err_name(e), e, where, g_stage, g_last_shader,
+                                logged == 60 ? "  (further GL errors suppressed)" : "");
+                  }
+              }
+              return count;
+          }
+
+          void ios32_diag_gl_info(void) {
+              const char *vendor = (const char *)glGetString(GL_VENDOR);
+              const char *rend   = (const char *)glGetString(GL_RENDERER);
+              const char *ver    = (const char *)glGetString(GL_VERSION);
+              const char *glsl   = (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION);
+              const char *ext    = (const char *)glGetString(GL_EXTENSIONS);
+              ios32_log("[GL] vendor='%s' renderer='%s'", vendor ? vendor : "(null)", rend ? rend : "(null)");
+              ios32_log("[GL] version='%s' glsl='%s'", ver ? ver : "(null)", glsl ? glsl : "(null)");
+              GLint v[8] = {0};
+              glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &v[0]);
+              glGetIntegerv(GL_MAX_VARYING_VECTORS, &v[1]);
+              glGetIntegerv(GL_MAX_VERTEX_UNIFORM_VECTORS, &v[2]);
+              glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_VECTORS, &v[3]);
+              glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &v[4]);
+              glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v[5]);
+              glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &v[6]);
+              ios32_log("[GL] limits: attribs=%d varyings=%d vs_uniforms=%d fs_uniforms=%d tex_units=%d tex_size=%d rb_size=%d",
+                        v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+              if (ext) ios32_log_text("[GL] extensions", ext);
+              ios32_gl_check("ios32_diag_gl_info");
           }
           EOF_SM64
           cat > src/pc/ios32/ios32_settings.h <<'EOF_SM64'
@@ -2189,6 +2715,8 @@ jobs:
           #include "gfx_ios32.h"
           #include "../configfile.h"
           #include "../ios32/ios32_host.h"
+          #include "../platform.h"
+          #include <string.h>
 
           #ifdef VERSION_EU
           # define FRAMERATE 25
@@ -2207,11 +2735,21 @@ jobs:
               return (tb.numer == tb.denom) ? t : (t * tb.numer / tb.denom);
           }
 
+          static int g_has_discard;
+
           static void gfx_ios32_init(const char *window_title) {
               (void)window_title;
+              ios32_stage("gfx: waiting for the UIKit GL view");
               // The view is created by the app delegate on the main thread; wait for it.
               for (int i = 0; i < 400 && !ios32_gl_view(); i++) usleep(10000);
+              if (!ios32_gl_view()) {
+                  ios32_log("[GFX] FATAL: the GL view was never created (root view controller did not load its view)");
+                  sys_fatal("GL view was never created");
+              }
+              ios32_stage("gfx: configure CAEAGLLayer (main thread)");
               __block CAEAGLLayer *layer = nil;
+              __block CGFloat used_scale = 1;
+              __block int app_state = -1;
               dispatch_sync(dispatch_get_main_queue(), ^{
                   UIView *v = ios32_gl_view();
                   // Big retina iPads cannot keep up at native res: render at 1x there.
@@ -2225,17 +2763,42 @@ jobs:
                   layer.contentsScale = scale;
                   layer.drawableProperties = @{ kEAGLDrawablePropertyRetainedBacking: @NO,
                                                 kEAGLDrawablePropertyColorFormat: kEAGLColorFormatRGBA8 };
+                  used_scale = scale;
+                  app_state = (int)[UIApplication sharedApplication].applicationState;   // 0 active, 1 inactive, 2 background
               });
+              ios32_log("[GFX] layer=%p class=%s scale=%.1f view=%.0fx%.0f appState=%d",
+                        layer, layer ? object_getClassName(layer) : "nil", used_scale,
+                        layer.bounds.size.width, layer.bounds.size.height, app_state);
+              if (!layer || ![layer isKindOfClass:[CAEAGLLayer class]]) {
+                  ios32_log("[GFX] FATAL: view layer is not a CAEAGLLayer");
+                  sys_fatal("GL view layer is not a CAEAGLLayer");
+              }
 
+              ios32_stage("gfx: create EAGLContext (OpenGL ES 2)");
               g_ctx = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
-              [EAGLContext setCurrentContext:g_ctx];
+              if (!g_ctx) {
+                  ios32_log("[GFX] FATAL: EAGLContext initWithAPI:OpenGLES2 returned nil (no OpenGL ES 2.0 on this device?)");
+                  sys_fatal("could not create an OpenGL ES 2.0 context");
+              }
+              if (![EAGLContext setCurrentContext:g_ctx]) {
+                  ios32_log("[GFX] FATAL: [EAGLContext setCurrentContext:] failed");
+                  sys_fatal("could not make the GL context current");
+              }
+              ios32_diag_gl_info();
+              const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+              g_has_discard = ext && strstr(ext, "GL_EXT_discard_framebuffer") != NULL;
 
+              ios32_stage("gfx: create framebuffer + renderbuffers");
               glGenFramebuffers(1, &g_fbo);
               glGenRenderbuffers(1, &g_color_rb);
               glGenRenderbuffers(1, &g_depth_rb);
               glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
               glBindRenderbuffer(GL_RENDERBUFFER, g_color_rb);
-              [g_ctx renderbufferStorage:GL_RENDERBUFFER fromDrawable:layer];
+              if (![g_ctx renderbufferStorage:GL_RENDERBUFFER fromDrawable:layer]) {
+                  ios32_log("[GFX] FATAL: renderbufferStorage:fromDrawable: failed (layer size %.0fx%.0f, appState=%d)",
+                            layer.bounds.size.width, layer.bounds.size.height, app_state);
+                  sys_fatal("could not allocate the drawable renderbuffer");
+              }
               glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g_color_rb);
               glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &g_w);
               glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &g_h);
@@ -2243,7 +2806,12 @@ jobs:
               glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, g_w, g_h);
               glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_depth_rb);
               GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-              ios32_log("[GL] %dx%d fbo status 0x%x, renderer %s", g_w, g_h, st, (const char *)glGetString(GL_RENDERER));
+              ios32_log("[GFX] drawable %dx%d, fbo status 0x%x (%s), discard_framebuffer=%d", g_w, g_h, st,
+                        st == GL_FRAMEBUFFER_COMPLETE ? "complete" : "INCOMPLETE", g_has_discard);
+              ios32_gl_check("framebuffer setup");
+              if (st != GL_FRAMEBUFFER_COMPLETE || g_w <= 0 || g_h <= 0) {
+                  sys_fatal("framebuffer is not complete (0x%x, %dx%d)", st, g_w, g_h);
+              }
 
               configWindow.w = g_w;
               configWindow.h = g_h;
@@ -2264,12 +2832,19 @@ jobs:
               uint64_t next = now_ns();
               for (;;) {
                   if (ios32_paused) {
-                      ios32_game_idle = 1;
-                      while (ios32_paused) usleep(20000);
+                      IOS32_STAGE("paused (app inactive)");
+                      glFinish();   // iOS kills apps that still have GL work in flight when they enter the background
+                      ios32_log("[GFX] paused: glFinish() done, GL idle");
+                      while (ios32_paused) { ios32_game_idle = 1; usleep(20000); }
                       ios32_game_idle = 0;
+                      ios32_log("[GFX] resumed");
+                      ios32_diag_resume();
                       next = now_ns();
                   }
-                  run_one_game_iter();
+                  @autoreleasepool {   // this thread never returns to a run loop: drain per frame or memory grows until jetsam
+                      ios32_diag_frame();
+                      run_one_game_iter();
+                  }
                   next += frame_ns;
                   uint64_t t = now_ns();
                   if (t < next) usleep((useconds_t)((next - t) / 1000));
@@ -2295,12 +2870,18 @@ jobs:
 
           static void gfx_ios32_swap_buffers_end(void) {
               if (ios32_paused) return;
-              glBindRenderbuffer(GL_RENDERBUFFER, g_color_rb);
-              [g_ctx presentRenderbuffer:GL_RENDERBUFFER];
-              // Contents are undefined after present: let the driver skip the restore.
-              const GLenum discard[] = { GL_DEPTH_ATTACHMENT };
+              ios32_gl_check("end of frame");
+              // Depth is not needed after the frame: tell the driver before present (saves a tile write-back).
               glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
-              glDiscardFramebufferEXT(GL_FRAMEBUFFER, 1, discard);
+              if (g_has_discard) {
+                  const GLenum discard[] = { GL_DEPTH_ATTACHMENT };
+                  glDiscardFramebufferEXT(GL_FRAMEBUFFER, 1, discard);
+              }
+              glBindRenderbuffer(GL_RENDERBUFFER, g_color_rb);
+              static int present_fail;
+              if (![g_ctx presentRenderbuffer:GL_RENDERBUFFER] && present_fail++ < 20)
+                  ios32_log("[GFX] presentRenderbuffer FAILED (context or drawable lost?) stage '%s'", ios32_diag_stage());
+              glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
           }
 
           static double gfx_ios32_get_time(void) { return 0.0; }
@@ -2383,6 +2964,8 @@ jobs:
 
           static bool paused_by_menu = false;
 
+          #define STEP(name) do { ios32_stage("init: %s", name); ios32_log("[init] %s", name); } while (0)
+
           OSMesg D_80339BEC;
           OSMesgQueue gSIEventMesgQueue;
 
@@ -2416,7 +2999,9 @@ jobs:
           #include "game/display.h" // for gGlobalTimer
           void send_display_list(struct SPTask *spTask) {
               if (!inited) return;
+              IOS32_STAGE("frame: gfx_run (rendering the display list)");
               gfx_run((Gfx *)spTask->task.t.data_ptr);
+              IOS32_STAGE("frame: game_loop_one_iteration (after render)");
           }
 
           #ifdef VERSION_EU
@@ -2428,8 +3013,10 @@ jobs:
           #endif
 
           void produce_one_frame(void) {
+              IOS32_STAGE("frame: handle_events");
               wm_api->handle_events();
               if(!paused_by_menu) {
+                  IOS32_STAGE("frame: gfx_start_frame");
                   gfx_start_frame();
                   const f32 master_mod = (f32)configMasterVolume / 127.0f;
                   set_sequence_player_volume(SEQ_PLAYER_LEVEL, (f32)configMusicVolume / 127.0f * master_mod);
@@ -2437,9 +3024,12 @@ jobs:
                   set_sequence_player_volume(SEQ_PLAYER_ENV, (f32)configEnvVolume / 127.0f * master_mod);
 
                   
+                  IOS32_STAGE("frame: game_loop_one_iteration");
                   game_loop_one_iteration();
+                  IOS32_STAGE("frame: rumble");
                   thread6_rumble_loop(NULL);
 
+                  IOS32_STAGE("frame: audio mix (create_next_audio_buffer)");
                   int samples_left = audio_api->buffered();
                   u32 num_audio_samples = samples_left < audio_api->get_desired_buffered() ? SAMPLES_HIGH : SAMPLES_LOW;
                   //printf("Audio samples: %d %u\n", samples_left, num_audio_samples);
@@ -2453,8 +3043,11 @@ jobs:
                   }
                   //printf("Audio samples before submitting: %d\n", audio_api->buffered());
 
+                  IOS32_STAGE("frame: audio play");
                   audio_api->play((u8 *)audio_buffer, 2 * num_audio_samples * 4);
+                  IOS32_STAGE("frame: gfx_end_frame / present");
                   gfx_end_frame();
+                  IOS32_STAGE("frame: done");
               }
           }
 
@@ -2520,8 +3113,10 @@ jobs:
           void main_func(void) {
               const char *gamedir = gCLIOpts.GameDir[0] ? gCLIOpts.GameDir : FS_BASEDIR;
               const char *userpath = gCLIOpts.SavePath[0] ? gCLIOpts.SavePath : sys_user_path();
+              STEP("fs_init");
               fs_init(sys_ropaths, gamedir, userpath);
 
+              STEP("configfile_load");
               configfile_load(configfile_name());
 
               if (gCLIOpts.FullScreen == 1)
@@ -2530,6 +3125,8 @@ jobs:
                   configWindow.fullscreen = false;
 
               const size_t poolsize = gCLIOpts.PoolSize ? gCLIOpts.PoolSize : DEFAULT_POOL_SIZE;
+              STEP("main pool malloc");
+              ios32_log("[init] main pool: %u bytes", (unsigned)poolsize);
               u64 *pool = malloc(poolsize);
               if (!pool) sys_fatal("Could not alloc %u bytes for main pool.\n", poolsize);
               main_pool_init(pool, pool + poolsize / sizeof(pool[0]));
@@ -2570,22 +3167,27 @@ jobs:
               ;
 
               #if defined(AAPI_IOS32)
+              STEP("audio_ios32.init (AudioQueue)");
               if (audio_api == NULL && audio_ios32.init())
                   audio_api = &audio_ios32;
               #endif
 
               if (audio_api == NULL) {
+                  ios32_log("[init] AudioQueue init FAILED -> silent audio");
                   audio_api = &audio_null;
               }
               
+              STEP("audio_init + sound_init (load sound banks)");
               audio_init();
               sound_init();
               
+              STEP("thread5_game_loop (game init)");
               thread5_game_loop(NULL);
 
               gfx_current_dimensions.width = 0;
               gfx_current_dimensions.height = 0;
               
+              STEP("gfx_init (EAGL + GL + shader precompile)");
               gfx_init(wm_api, rendering_api, window_title);
               wm_api->set_keyboard_callbacks(keyboard_on_key_down, keyboard_on_key_up, keyboard_on_all_keys_up);
               
@@ -3034,6 +3636,8 @@ jobs:
 
           static void sys_fatal_impl(const char *msg) {
               ios32_log("FATAL: %s", msg);
+              ios32_log("FATAL: stage was '%s'", ios32_diag_stage());
+              ios32_diag_backtrace("sys_fatal");
               fprintf(stderr, "FATAL ERROR:\n%s\n", msg);
               fflush(stderr);
               exit(1);
@@ -3172,6 +3776,9 @@ jobs:
           # endif
           #elif defined(WAPI_IOS32)
           # include <stdio.h>
+          # include <stdlib.h>
+          # include <string.h>
+          # include "../ios32/ios32_host.h"
           # include <OpenGLES/ES2/gl.h>
           # include <OpenGLES/ES2/glext.h>
           #elif defined(WAPI_SDL1)
@@ -3207,7 +3814,8 @@ jobs:
               bool filter;
           };
 
-          static struct ShaderProgram shader_program_pool[64];
+          #define MAX_SHADER_PROGRAMS 200   // was 64 with no bounds check: overflowed static memory
+          static struct ShaderProgram shader_program_pool[MAX_SHADER_PROGRAMS];
           static uint8_t shader_program_pool_size;
           static GLuint opengl_vbo;
 
@@ -3230,8 +3838,10 @@ jobs:
               size_t pos = 0;
 
               for (int i = 0; i < prg->num_attribs; i++) {
-                  glEnableVertexAttribArray(prg->attrib_locations[i]);
-                  glVertexAttribPointer(prg->attrib_locations[i], prg->attrib_sizes[i], GL_FLOAT, GL_FALSE, num_floats * sizeof(float), (void *) (pos * sizeof(float)));
+                  if (prg->attrib_locations[i] >= 0) {   // -1 = optimized out by the GLSL compiler: never hand that to the driver
+                      glEnableVertexAttribArray(prg->attrib_locations[i]);
+                      glVertexAttribPointer(prg->attrib_locations[i], prg->attrib_sizes[i], GL_FLOAT, GL_FALSE, num_floats * sizeof(float), (void *) (pos * sizeof(float)));
+                  }
                   pos += prg->attrib_sizes[i];
               }
           }
@@ -3242,7 +3852,7 @@ jobs:
           }
 
           static inline void gfx_opengl_set_texture_uniforms(struct ShaderProgram *prg, const int tile) {
-              if (prg->used_textures[tile] && opengl_tex[tile]) {
+              if (prg && prg->used_textures[tile] && opengl_tex[tile]) {
                   glUniform2f(prg->uniform_locations[tile*2 + 0], opengl_tex[tile]->size[0], opengl_tex[tile]->size[1]);
                   glUniform1i(prg->uniform_locations[tile*2 + 1], opengl_tex[tile]->filter);
               }
@@ -3251,7 +3861,7 @@ jobs:
           static void gfx_opengl_unload_shader(struct ShaderProgram *old_prg) {
               if (old_prg != NULL) {
                   for (int i = 0; i < old_prg->num_attribs; i++)
-                      glDisableVertexAttribArray(old_prg->attrib_locations[i]);
+                      if (old_prg->attrib_locations[i] >= 0) glDisableVertexAttribArray(old_prg->attrib_locations[i]);
                   if (old_prg == opengl_prg)
                       opengl_prg = NULL;
               } else {
@@ -3348,7 +3958,15 @@ jobs:
           }
 
           static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(uint32_t shader_id) {
-              uint8_t c[2][4];
+              #ifdef USE_GLES
+                  shader_id &= ~SHADER_OPT_NOISE;   // noise is not generated on GLES: never build duplicate programs for it
+              #endif
+                  if (shader_program_pool_size >= MAX_SHADER_PROGRAMS) {
+                      ios32_log("[GL] FATAL: shader pool exhausted (%d programs)", MAX_SHADER_PROGRAMS);
+                      sys_fatal("shader pool exhausted (%d programs)", MAX_SHADER_PROGRAMS);
+                  }
+                  ios32_stage("shader %08x: generate source", shader_id);
+                  uint8_t c[2][4];
               for (int i = 0; i < 4; i++) {
                   c[0][i] = (shader_id >> (i * 3)) & 7;
                   c[1][i] = (shader_id >> (12 + i * 3)) & 7;
@@ -3384,8 +4002,8 @@ jobs:
               bool do_mix[2] = { c[0][1] == c[0][3], c[1][1] == c[1][3] };
               bool color_alpha_same = (shader_id & 0xfff) == ((shader_id >> 12) & 0xfff);
 
-              char vs_buf[1024];
-              char fs_buf[2048];
+              char vs_buf[4096];
+              char fs_buf[16384];
               size_t vs_len = 0;
               size_t fs_len = 0;
               size_t num_floats = 4;
@@ -3550,42 +4168,62 @@ jobs:
               fclose(f);*/
               
               
+              if (vs_len >= sizeof vs_buf - 16 || fs_len >= sizeof fs_buf - 16)
+                  sys_fatal("generated shader is too large (vs %u, fs %u bytes)", (unsigned)vs_len, (unsigned)fs_len);
               const GLchar *sources[2] = { vs_buf, fs_buf };
-              const GLint lengths[2] = { vs_len, fs_len };
+              const GLint lengths[2] = { (GLint)vs_len, (GLint)fs_len };
               GLint success;
+              char error_log[2048];
+              GLsizei log_len;
 
+              ios32_stage("shader %08x: compile vertex shader", shader_id);
               GLuint vertex_shader = glCreateShader(GL_VERTEX_SHADER);
               glShaderSource(vertex_shader, 1, &sources[0], &lengths[0]);
               glCompileShader(vertex_shader);
               glGetShaderiv(vertex_shader, GL_COMPILE_STATUS, &success);
               if (!success) {
-                  GLint max_length = 0;
-                  glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &max_length);
-                  char error_log[1024];
-                  fprintf(stderr, "Vertex shader compilation failed\n");
-                  glGetShaderInfoLog(vertex_shader, max_length, NULL, &error_log[0]);
-                  fprintf(stderr, "%s\n", &error_log[0]);
-                  sys_fatal("vertex shader compilation failed (see terminal)");
+                  log_len = 0; error_log[0] = 0;
+                  glGetShaderInfoLog(vertex_shader, sizeof error_log - 1, &log_len, error_log);
+                  error_log[log_len > 0 ? log_len : 0] = 0;
+                  ios32_log("[GL] VERTEX shader %08x FAILED to compile", shader_id);
+                  ios32_log_text("[GL] info log", error_log);
+                  ios32_log_text("[GL] vertex shader source", vs_buf);
+                  sys_fatal("vertex shader %08x compilation failed (see sm64.log)", shader_id);
               }
 
+              ios32_stage("shader %08x: compile fragment shader", shader_id);
               GLuint fragment_shader = glCreateShader(GL_FRAGMENT_SHADER);
               glShaderSource(fragment_shader, 1, &sources[1], &lengths[1]);
               glCompileShader(fragment_shader);
               glGetShaderiv(fragment_shader, GL_COMPILE_STATUS, &success);
               if (!success) {
-                  GLint max_length = 0;
-                  glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &max_length);
-                  char error_log[1024];
-                  fprintf(stderr, "Fragment shader compilation failed\n");
-                  glGetShaderInfoLog(fragment_shader, max_length, &max_length, &error_log[0]);
-                  fprintf(stderr, "%s\n", &error_log[0]);
-                  sys_fatal("fragment shader compilation failed (see terminal)");
+                  log_len = 0; error_log[0] = 0;
+                  glGetShaderInfoLog(fragment_shader, sizeof error_log - 1, &log_len, error_log);
+                  error_log[log_len > 0 ? log_len : 0] = 0;
+                  ios32_log("[GL] FRAGMENT shader %08x FAILED to compile", shader_id);
+                  ios32_log_text("[GL] info log", error_log);
+                  ios32_log_text("[GL] fragment shader source", fs_buf);
+                  sys_fatal("fragment shader %08x compilation failed (see sm64.log)", shader_id);
               }
 
+              ios32_stage("shader %08x: link program", shader_id);
               GLuint shader_program = glCreateProgram();
               glAttachShader(shader_program, vertex_shader);
               glAttachShader(shader_program, fragment_shader);
               glLinkProgram(shader_program);
+              glGetProgramiv(shader_program, GL_LINK_STATUS, &success);
+              if (!success) {
+                  log_len = 0; error_log[0] = 0;
+                  glGetProgramInfoLog(shader_program, sizeof error_log - 1, &log_len, error_log);
+                  error_log[log_len > 0 ? log_len : 0] = 0;
+                  ios32_log("[GL] PROGRAM %08x FAILED to link", shader_id);
+                  ios32_log_text("[GL] info log", error_log);
+                  ios32_log_text("[GL] vertex shader source", vs_buf);
+                  ios32_log_text("[GL] fragment shader source", fs_buf);
+                  sys_fatal("shader program %08x failed to link (see sm64.log)", shader_id);
+              }
+              glDeleteShader(vertex_shader);     // the program keeps them alive; frees driver memory on 256 MB devices
+              glDeleteShader(fragment_shader);
 
               size_t cnt = 0;
 
@@ -3614,6 +4252,9 @@ jobs:
                   ++cnt;
               }
 
+              for (size_t k = 0; k < cnt; k++)
+                  if (prg->attrib_locations[k] < 0)
+                      ios32_log("[GL] WARNING shader %08x: vertex attribute #%u optimized out (location -1), skipped", shader_id, (unsigned)k);
               prg->shader_id = shader_id;
               prg->opengl_program_id = shader_program;
               prg->num_inputs = num_inputs;
@@ -3622,6 +4263,16 @@ jobs:
               prg->num_floats = num_floats;
               prg->num_attribs = cnt;
 
+              // resolve uniform locations BEFORE load_shader(): it uploads them via set_texture_uniforms()
+              glUseProgram(shader_program);
+              if (used_textures[0]) {
+                  prg->uniform_locations[0] = glGetUniformLocation(shader_program, "uTex0Size");
+                  prg->uniform_locations[1] = glGetUniformLocation(shader_program, "uTex0Filter");
+              }
+              if (used_textures[1]) {
+                  prg->uniform_locations[2] = glGetUniformLocation(shader_program, "uTex1Size");
+                  prg->uniform_locations[3] = glGetUniformLocation(shader_program, "uTex1Filter");
+              }
               gfx_opengl_load_shader(prg);
 
               if (used_textures[0]) {
@@ -3644,10 +4295,19 @@ jobs:
                   prg->used_noise = false;
               }
 
+              ios32_stat_shaders = shader_program_pool_size;
+              ios32_log("[GL] shader #%d id=%08x tex=%d%d inputs=%d alpha=%d fog=%d edge=%d (vs %u, fs %u bytes)",
+                        shader_program_pool_size, shader_id, used_textures[0], used_textures[1], num_inputs,
+                        opt_alpha, opt_fog, opt_texture_edge, (unsigned)vs_len, (unsigned)fs_len);
+              ios32_gl_check("shader create");
+              ios32_stage("shader %08x: done", shader_id);
               return prg;
           }
 
           static struct ShaderProgram *gfx_opengl_lookup_shader(uint32_t shader_id) {
+          #ifdef USE_GLES
+              shader_id &= ~SHADER_OPT_NOISE;   // same normalisation as in create_and_load_new_shader
+          #endif
               for (size_t i = 0; i < shader_program_pool_size; i++) {
                   if (shader_program_pool[i].shader_id == shader_id) {
                       return &shader_program_pool[i];
@@ -3672,10 +4332,15 @@ jobs:
                   opengl_tex[1] = NULL;
               }
               glGenTextures(1, &tex_cache[num_textures].gltex);
+              ios32_stat_textures = num_textures + 1;
               return num_textures++;
           }
 
           static void gfx_opengl_select_texture(int tile, GLuint texture_id) {
+               if (texture_id >= (GLuint)num_textures) {
+                   ios32_log("[GL] select_texture: bad texture id %u (have %d) - ignored", texture_id, num_textures);
+                   return;
+               }
                opengl_tex[tile] = tex_cache + texture_id;
                opengl_curtex = tile;
                glActiveTexture(GL_TEXTURE0 + tile);
@@ -3684,7 +4349,12 @@ jobs:
           }
 
           static void gfx_opengl_upload_texture(uint8_t *rgba32_buf, int width, int height) {
+              if (!opengl_tex[opengl_curtex]) {
+                  ios32_log("[GL] upload_texture: no texture selected for tile %d - skipped", opengl_curtex);
+                  return;
+              }
               glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
+              ios32_gl_check("glTexImage2D");
               opengl_tex[opengl_curtex]->size[0] = width;
               opengl_tex[opengl_curtex]->size[1] = height;
           }
@@ -3750,6 +4420,12 @@ jobs:
 
           static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
               //printf("flushing %d tris\n", buf_vbo_num_tris);
+              if (!opengl_prg) {
+                  static int warned;
+                  if (!warned++) ios32_log("[GL] draw_triangles with no shader bound - skipped (stage '%s')", ios32_diag_stage());
+                  return;
+              }
+              ios32_diag_set_draw(opengl_prg->shader_id, (int)buf_vbo_num_tris);
               glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
               glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
           }
@@ -3782,9 +4458,10 @@ jobs:
               if (!tex_cache) sys_fatal("out of memory allocating texture cache");
 
               // check GL version
-              int vmajor, vminor;
+              int vmajor = 0, vminor = 0;
               bool is_es = false;
               gl_get_version(&vmajor, &vminor, &is_es);
+              ios32_log("[GL] gfx_opengl_init: GL version %d.%d (ES=%d)", vmajor, vminor, is_es);
               if (vmajor < 2 && vminor < 1 && !is_es)
                   sys_fatal("OpenGL 2.1+ is required.\nReported version: %s%d.%d", is_es ? "ES" : "", vmajor, vminor);
 
@@ -3794,6 +4471,7 @@ jobs:
               
               glDepthFunc(GL_LEQUAL);
               glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+              ios32_gl_check("gfx_opengl_init");
           }
 
           static void gfx_opengl_on_resize(void) {
@@ -4481,6 +5159,30 @@ jobs:
           responsive controls, exit course anywhere, huge/tiny Mario. Это те же читы, что уже есть в игре
           (`src/pc/cheats.c`), состояние сохраняется в `touch_settings.cfg`. Дополнительно на экране появилась
           кнопка **L** (раньше её не было, из-за чего меню читов в опциях нельзя было открыть).
+
+          ## Диагностика краша (iOS 6+)
+
+          Каждый запуск пишет `Documents/sm64.log` (iTunes File Sharing, либо
+          `/var/mobile/Applications/<UUID>/Documents/` на джейлбрейке). Рядом лежат
+          `sm64.prev.log` (прошлый запуск) и `sm64.crash.log` (копия прошлого лога, если тот запуск
+          закончился не штатно). stdout/stderr игры тоже пишутся в этот файл.
+
+          Что смотреть:
+
+          - `[boot]` — модель, версия iOS, RAM, экран; `!!! PREVIOUS RUN DID NOT EXIT CLEANLY` — прошлый
+            запуск умер (`crashed` — есть полный отчёт; `running` — убит без сигнала: jetsam/OOM, watchdog).
+          - `[init] ...` и `stage:` — на каком шаге умер запуск (fs_init, пул, звук, game init, gfx_init, шейдеры).
+          - `[GL] ...` — строки/лимиты GPU, каждый созданный шейдер, любые `GL ERROR`, ошибки компиляции и
+            линковки шейдеров вместе с исходником.
+          - `=== CRASH ===` — сигнал и `si_code` (`BUS_ADRALN` = невыровненный доступ, `SEGV_MAPERR` = NULL/мусорный
+            указатель), адрес сбоя, регистры, backtrace (с именами функций), последний `stage`, последний
+            draw-call (id шейдера, число треугольников), память.
+          - `[hb]` каждые 5 секунд: fps, rss, free, число шейдеров/текстур. Растущий rss = утечка/jetsam.
+          - `[slow]` — кадры дольше 250 мс; `[life]` — сворачивание/разворачивание; `[mem] MEMORY WARNING`.
+
+          Адрес из backtrace → функция: `адрес - slide` (поля `file` и `slide` есть в отчёте) ищется в
+          `sm64ios32.symbols.txt` (артефакт сборки, `nm -n`), например:
+          `awk -v a=0x0012abcd '{ if (strtonum("0x"$1) > strtonum(a)) { print prev; exit } prev=$0 }' sm64ios32.symbols.txt`
           EOF_SM64
           base64 -d > 'ios32/LaunchImage-480.png' <<'EOF_SM64'
           iVBORw0KGgoAAAANSUhEUgAAAeAAAAFACAIAAADrqjgsAAAB1klEQVR42u3BMQEAAADCoPVPbQlPoAAAAAAAAAAAAAAAAAAAAAAA
@@ -4714,6 +5416,30 @@ jobs:
           chmod +x build_ios32.sh
           ls -la ios32 src/pc/ios32
 
+      - name: Patch gfx_pc.c (combiner pool overflow guard)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = "src/pc/gfx/gfx_pc.c"
+          s = open(p).read()
+          def sub(old, new):
+              global s
+              if new in s:
+                  return
+              assert s.count(old) == 1, "gfx_pc.c anchor not found/unique: " + old
+              s = s.replace(old, new)
+          # 64 entries and no bounds check: the 65th combiner overwrote neighbouring statics
+          sub("static struct ColorCombiner color_combiner_pool[64];\nstatic uint8_t color_combiner_pool_size;",
+              "static struct ColorCombiner color_combiner_pool[512];\nstatic uint16_t color_combiner_pool_size;")
+          sub("    gfx_flush();\n    struct ColorCombiner *comb = &color_combiner_pool[color_combiner_pool_size++];",
+              "    gfx_flush();\n    if (color_combiner_pool_size >= sizeof(color_combiner_pool) / sizeof(color_combiner_pool[0])) {\n        // pool full: forget the combiners (the GL programs stay cached in gfx_opengl.c)\n        color_combiner_pool_size = 0;\n        prev_combiner = NULL;\n    }\n    struct ColorCombiner *comb = &color_combiner_pool[color_combiner_pool_size++];")
+          # GLES never generates the noise path, so the bit only creates duplicate combiners/programs
+          sub("    if (use_noise) cc_id |= SHADER_OPT_NOISE;",
+              "#ifndef USE_GLES\n    if (use_noise) cc_id |= SHADER_OPT_NOISE;\n#endif")
+          open(p, "w").write(s)
+          PY
+          grep -n "color_combiner_pool\[" src/pc/gfx/gfx_pc.c | head -3
+
       - name: Install host tools
         run: |
           sudo apt-get update
@@ -4821,6 +5547,17 @@ jobs:
           chmod +x build_ios32.sh
           ./build_ios32.sh 2>&1 | tee build-ios32.log
 
+      - name: Export symbol table (decode crash addresses from sm64.log)
+        if: always()
+        run: |
+          BIN="build/sm64ios32.app/sm64ios32"
+          NM="$(ls "$THEOS"/toolchain/linux/iphone/bin/*nm 2>/dev/null | head -n1 || true)"
+          [ -n "$NM" ] || NM="$(command -v llvm-nm || command -v nm || true)"
+          if [ -n "$NM" ] && [ -f "$BIN" ]; then
+            "$NM" -n "$BIN" > sm64ios32.symbols.txt 2>/dev/null || true
+          fi
+          ls -la sm64ios32.symbols.txt 2>/dev/null || echo "no symbol table exported"
+
       - name: Verify Mach-O
         env:
           VERSION: ${{ inputs.version }}
@@ -4834,6 +5571,8 @@ jobs:
           OTOOL="$(ls "$TOOLBIN"/*otool* 2>/dev/null | head -n1 || true)"
           if [ -n "$OTOOL" ]; then
             "$OTOOL" -hv -l "$BIN" | grep -E "cputype|ARM|LC_VERSION_MIN|version|minos" | head -10 || true
+            echo "--- linked libraries (anything missing on iOS 6 shows up here) ---"
+            "$OTOOL" -L "$BIN" || true
           fi
           file "$BIN" | grep -qi "arm" || { echo "::error::not an ARM Mach-O"; exit 1; }
           # must be an armv7 build for iOS 7.0, not an arm64/SDL leftover
@@ -4897,6 +5636,7 @@ jobs:
           path: |
             SM64-armv7-*.ipa
             SM64-armv7-*.deb
+            sm64ios32.symbols.txt
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
